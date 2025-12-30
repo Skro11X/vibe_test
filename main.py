@@ -1,113 +1,78 @@
-import sqlite3
-import uvicorn
-from fastapi import FastAPI, Request, Form
-from fastapi.responses import HTMLResponse, RedirectResponse
-from jinja2 import Template
+from datetime import datetime
+from typing import List, Optional
 
-# --- Конфигурация ---
-DB_NAME = "notes.db"
-app = FastAPI(title="Simple Notes")
+from fastapi import FastAPI, HTTPException, Depends, status
+from pydantic import BaseModel
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text
+from sqlalchemy.orm import sessionmaker, Session, declarative_base
 
-# --- HTML Шаблон (встроен прямо в код для однофайловости) ---
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Мои Заметки</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <style>
-        body { background-color: #f8f9fa; padding-top: 50px; }
-        .note-card { transition: 0.2s; }
-        .note-card:hover { transform: translateY(-3px); box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
-        .container { max-width: 800px; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <h1 class="text-center mb-4">📝 Мои Заметки</h1>
-        
-        <!-- Форма добавления -->
-        <div class="card shadow-sm mb-5">
-            <div class="card-body">
-                <form action="/add" method="post" class="d-flex gap-2">
-                    <input type="text" name="content" class="form-control" placeholder="Напишите что-нибудь..." required autocomplete="off">
-                    <button type="submit" class="btn btn-primary">Добавить</button>
-                </form>
-            </div>
-        </div>
+# --- Конфигурация базы данных (SQLite) ---
+DATABASE_URL = "sqlite:///./notes.db"
 
-        <!-- Список заметок -->
-        <div class="row row-cols-1 row-cols-md-2 g-3">
-            {% for note in notes %}
-            <div class="col">
-                <div class="card h-100 shadow-sm note-card">
-                    <div class="card-body d-flex justify-content-between align-items-center">
-                        <p class="card-text mb-0">{{ note.content }}</p>
-                        <form action="/delete/{{ note.id }}" method="post" style="margin-left: 10px;">
-                            <button type="submit" class="btn btn-outline-danger btn-sm" title="Удалить">&times;</button>
-                        </form>
-                    </div>
-                    <div class="card-footer text-muted" style="font-size: 0.8em;">
-                        ID: {{ note.id }}
-                    </div>
-                </div>
-            </div>
-            {% else %}
-            <div class="col-12 text-center text-muted">
-                <p>Заметок пока нет. Создайте первую!</p>
-            </div>
-            {% endfor %}
-        </div>
-    </div>
-</body>
-</html>
-"""
+# Создаем движок. connect_args нужен только для SQLite
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
 
-# --- Работа с БД ---
-def init_db():
-    """Создает таблицу, если она не существует"""
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT)")
+# --- SQLAlchemy Модели ---
+class NoteDB(Base):
+    __tablename__ = "notes"
 
-def get_all_notes():
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.row_factory = sqlite3.Row  # Чтобы обращаться к полям по имени
-        cursor = conn.execute("SELECT * FROM notes ORDER BY id DESC")
-        return cursor.fetchall()
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, index=True)
+    text = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
-def add_note_to_db(content: str):
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.execute("INSERT INTO notes (content) VALUES (?)", (content,))
+# Создаем таблицы при старте (для простоты)
+Base.metadata.create_all(bind=engine)
 
-def delete_note_from_db(note_id: int):
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+# --- Pydantic Схемы (Валидация) ---
+class NoteBase(BaseModel):
+    title: str
+    text: str
 
-# --- События запуска ---
-@app.on_event("startup")
-def on_startup():
-    init_db()
+class NoteCreate(NoteBase):
+    pass
+
+class NoteResponse(NoteBase):
+    id: int
+    created_at: datetime
+
+    class Config:
+        from_attributes = True # Позволяет Pydantic читать данные из ORM объектов
+
+# --- Приложение FastAPI ---
+app = FastAPI(title="Notes Service")
+
+# Dependency для получения сессии БД
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 # --- Эндпоинты ---
-@app.get("/", response_class=HTMLResponse)
-def read_notes(request: Request):
-    notes = get_all_notes()
-    # Рендерим шаблон вручную, используя Jinja2 Template
-    template = Template(HTML_TEMPLATE)
-    return template.render(notes=notes)
 
-@app.post("/add")
-def add_note(content: str = Form(...)):
-    add_note_to_db(content)
-    return RedirectResponse(url="/", status_code=303)
+@app.post("/notes", response_model=NoteResponse, status_code=status.HTTP_201_CREATED)
+def create_note(note: NoteCreate, db: Session = Depends(get_db)):
+    """Создать новую заметку"""
+    db_note = NoteDB(title=note.title, text=note.text)
+    db.add(db_note)
+    db.commit()
+    db.refresh(db_note)
+    return db_note
 
-@app.post("/delete/{note_id}")
-def delete_note(note_id: int):
-    delete_note_from_db(note_id)
-    return RedirectResponse(url="/", status_code=303)
+@app.get("/notes", response_model=List[NoteResponse])
+def read_notes(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+    """Получить список заметок (с пагинацией)"""
+    notes = db.query(NoteDB).offset(skip).limit(limit).all()
+    return notes
 
-# --- Запуск (для отладки через python main.py) ---
-if __name__ == "__main__":
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+@app.get("/notes/{note_id}", response_model=NoteResponse)
+def read_note(note_id: int, db: Session = Depends(get_db)):
+    """Получить одну заметку по ID"""
+    note = db.query(NoteDB).filter(NoteDB.id == note_id).first()
+    if note is None:
+        raise HTTPException(status_code=404, detail="Note not found")
+    return note
